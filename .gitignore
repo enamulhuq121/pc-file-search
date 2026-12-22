@@ -1,0 +1,16 @@
+Data/
+Verified.json
+Project-Folders.json
+Excel/
+*.csv
+*.xlsx
+*.xls
+*.db
+*.sqlite*
+*.log
+*.tmp
+*.zip
+__pycache__/
+*.py[cod]
+.env*
+*.before-*.py
