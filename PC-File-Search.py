@@ -1,4 +1,4 @@
-import csv, json, os, queue, re, sys, threading, time, unicodedata
+import csv, os, queue, re, sqlite3, sys, threading, time
 
 from pathlib import Path
 
@@ -10,160 +10,10 @@ import tkinter as tk
 
 BASE=Path(__file__).resolve().parent
 
-LIMIT=200
+from index_core import (LIMIT, HEADER, Index, norm, paths_index, load_index, bangla_date,
+                        find, find_folders, find_inside)
 
-def norm(s): return unicodedata.normalize('NFC', s).casefold()
-
-def paths_index(base):
-
-    d=json.loads((base/'Verified.json').read_text(encoding='utf-8-sig'))
-
-    paths=[base/'Data'/f'{drive}-{n:03}.csv' for drive,stats in d['drives'].items()
-
-           for n in range(1,stats.get('Parts',0)+1)]
-
-    if len(paths)!=d['verified_parts'] or any(not p.is_file() for p in paths):
-
-        raise ValueError('ইনডেক্সের এক বা একাধিক অংশ পাওয়া যায়নি।')
-
-    return paths,d['file_count']
-
-def find(paths, term, drive='', mode='path', stop=None, limit=LIMIT):
-
-    needle=norm(term.strip())
-
-    if not needle: return [],False
-
-    if mode=="folder": return find_folders(paths,needle,drive,stop,limit)
-
-    found=[]
-
-    for p in paths:
-
-        if stop and stop.is_set(): return [],False
-
-        if drive and p.name[0]!=drive: continue
-
-        with p.open(encoding='utf-8-sig',newline='') as f:
-
-            rows=csv.reader(f)
-
-            if next(rows,None)!=['Drive','File name','Extension','Folder','Full path','Bytes','Modified (local)','Attributes']:
-
-                raise ValueError('ইনডেক্সের একটি CSV অংশের কলাম মেলেনি।')
-
-            for i,r in enumerate(rows):
-
-                if i%2048==0 and stop and stop.is_set(): return [],False
-
-                if len(r)!=8: raise ValueError('ইনডেক্সের একটি সারি পড়া যায়নি।')
-
-                title=r[4].rsplit('\\',1)[-1]
-
-                if needle in norm(title if mode=='name' else r[4]):
-
-                    if len(found)==limit: return found,True
-
-                    found.append((title,r[0]+':',r[4],r[5],r[6]))
-
-    return found,False
-
-
-
-def find_folders(paths, needle, drive='', stop=None, limit=LIMIT):
-
-    import ntpath
-
-    exact,partial={},{}
-
-    overflow=False
-
-    header=['Drive','File name','Extension','Folder','Full path','Bytes','Modified (local)','Attributes']
-
-    for p in paths:
-
-        if stop and stop.is_set(): return [],False
-
-        if drive and p.name[0]!=drive: continue
-
-        previous=None
-
-        with p.open(encoding='utf-8-sig',newline='') as f:
-
-            rows=csv.reader(f)
-
-            if next(rows,None)!=header: raise ValueError('ইনডেক্সের একটি CSV অংশের কলাম মেলেনি।')
-
-            for i,r in enumerate(rows):
-
-                if i%2048==0 and stop and stop.is_set(): return [],False
-
-                if len(r)!=8: raise ValueError('ইনডেক্সের একটি সারি পড়া যায়নি।')
-
-                folder=r[3]
-
-                if folder==previous:continue
-
-                previous=folder
-
-                if needle not in norm(folder) or not re.match(r'^[A-Za-z]:\\',folder):continue
-
-                while True:
-
-                    leaf=ntpath.basename(folder);q=norm(leaf)
-
-                    if not leaf:break
-
-                    if needle in q:
-
-                        k=norm(ntpath.normpath(folder)); target=exact if needle==q else partial
-
-                        if k not in target:
-
-                            if len(target)<limit:
-
-                                target[k]=(leaf,folder[:2],folder,'','')
-
-                            else:
-
-                                overflow=True
-
-                                if target is exact:return list(exact.values()),True
-
-                    parent=ntpath.dirname(folder)
-
-                    if not parent or folder==parent:break
-
-                    folder=parent
-
-    hits=list(exact.values())+list(partial.values())
-
-    return hits[:limit],overflow or len(hits)>limit
-
-
-
-
-def find_inside(paths,folder,term='',stop=None,limit=LIMIT,page=0):
-    import ntpath
-    target=norm(ntpath.normpath(folder)); needle=norm(term.strip())
-    results=[];skip=page*limit
-    header=['Drive','File name','Extension','Folder','Full path','Bytes','Modified (local)','Attributes']
-    for p in paths:
-        if stop and stop.is_set():return [],False
-        if p.name[0].casefold()!=target[0]:continue
-        with p.open(encoding='utf-8-sig',newline='') as f:
-            rows=csv.reader(f)
-            if next(rows,None)!=header:raise ValueError('ইনডেক্সের একটি অংশ পড়া যায়নি।')
-            for i,r in enumerate(rows):
-                if i%2048==0 and stop and stop.is_set():return [],False
-                if len(r)!=8:raise ValueError('ইনডেক্সের একটি সারি পড়া যায়নি।')
-                if norm(r[3])!=target:continue
-                name=ntpath.basename(r[4])
-                if needle and needle not in norm(name):continue
-                if skip:skip-=1;continue
-                if len(results)==limit:return results,True
-                results.append((name,r[0]+':',r[4],r[5],r[6]))
-    return results,False
+READ_ERRORS=(OSError,UnicodeError,csv.Error,ValueError,sqlite3.Error)
 
 from project_view import ProjectView
 
@@ -174,9 +24,11 @@ from project_view import load_catalog
 
 class Search:
 
-    def __init__(self,root,paths,total,folder_scope=None):
+    def __init__(self,root,paths,total,folder_scope=None,day=None):
 
-        self.root=root; self.paths=paths; self.total=total; self.folder_scope=folder_scope; self.page=0; self.has_more=False; self.last_q=None
+        if not isinstance(paths,Index): paths=Index(paths)
+
+        self.root=root; self.paths=paths; self.day=day; self.total=total; self.folder_scope=folder_scope; self.page=0; self.has_more=False; self.last_q=None
 
         self.events=queue.Queue(); self.stop=None; self.job=0; self.result_folder=False
 
@@ -207,7 +59,7 @@ class Search:
             ttk.Combobox(bar,textvariable=self.mode,values=['নাম ও পাথ','শুধু নাম','শুধু ফোল্ডার'],state='readonly',width=12).pack(side='left',padx=5)
 
         if not folder_scope:
-            ttk.Combobox(bar,textvariable=self.drive,values=['সব']+sorted({p.name[0] for p in paths}),state='readonly',width=5).pack(side='left')
+            ttk.Combobox(bar,textvariable=self.drive,values=['সব']+paths.drives(),state='readonly',width=5).pack(side='left')
 
         ttk.Button(bar,text='খুঁজুন',command=self.start).pack(side='left',padx=5)
 
@@ -261,6 +113,13 @@ class Search:
 
         root.protocol('WM_DELETE_WINDOW',self.close);self.poll_timer=root.after(65,self.poll)
         if folder_scope: self.start()
+        else: threading.Thread(target=self.warm,daemon=True).start()
+
+    def warm(self):
+
+        try: self.paths.ensure()
+
+        except READ_ERRORS: pass
 
     def select(self,_=None):
 
@@ -302,7 +161,7 @@ class Search:
     def open_projects(self):
         try:
             self.project_view = ProjectView(self.root, BASE / 'Project-Folders.json',
-                         lambda path: Search(tk.Toplevel(self.root), self.paths, self.total, path))
+                         lambda path: Search(tk.Toplevel(self.root), self.paths, self.total, path, self.day))
         except (OSError, ValueError) as exc:
             messagebox.showerror('প্রজেক্ট তালিকা খুলতে পারিনি', str(exc), parent=self.root)
 
@@ -333,7 +192,7 @@ class Search:
         p=self.path.get()
         if not p or not self.result_folder:
             self.status.set('শুধু ফোল্ডার মোডে খুঁজে একটি ফোল্ডার বাছুন।');return
-        Search(tk.Toplevel(self.root),self.paths,self.total,p)
+        Search(tk.Toplevel(self.root),self.paths,self.total,p,self.day)
     def turn(self,d):
         if (d<0 and self.page>0) or (d>0 and self.has_more): self.start(self.page+d)
     def start(self,page=0):
@@ -358,7 +217,7 @@ class Search:
 
         self.result_folder=(m=='folder')
 
-        self.tree.delete(*self.tree.get_children());self.path.set('');self.status.set('ইনডেক্সে খুঁজছি…')
+        self.tree.delete(*self.tree.get_children());self.path.set('');self.status.set('ইনডেক্সে খুঁজছি…' if self.paths.ready else 'প্রথমবার ইনডেক্স গুছিয়ে নিচ্ছি, একটু সময় লাগবে…')
 
         def work():
 
@@ -449,9 +308,11 @@ if __name__=='__main__':
 
         root=Tk()
 
-        try: Search(root,*paths_index(BASE))
+        try:
+            index,total,day=load_index(BASE)
+            Search(root,index,total,day=day)
 
-        except (OSError,ValueError,KeyError) as exc:
+        except (OSError,ValueError,KeyError,TypeError) as exc:
 
             root.withdraw();messagebox.showerror('ইনডেক্স খুলতে পারিনি',str(exc));root.destroy()
 
